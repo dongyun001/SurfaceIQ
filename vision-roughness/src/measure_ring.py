@@ -50,6 +50,7 @@ import annotate
 import concentric
 import config
 import fit_ellipse_ring
+import roughness
 import thickness
 from camera_adapter import create_camera
 
@@ -169,9 +170,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shape", choices=["circle", "rect"], default="circle",
                    help="circle=圆形件（默认，列同心边）；"
                         "rect=方形/矩形件（四条边，按对边距出宽高）")
-    p.add_argument("--mode", choices=["diameter", "thickness"], default="diameter",
+    p.add_argument("--mode", choices=["diameter", "thickness", "roughness"],
+                   default="diameter",
                    help="diameter=同心边/孔（默认）；thickness=侧视厚度"
-                        "（同一台相机换 0.3x 远心镜头后使用）")
+                        "（同一台相机换 0.3x 远心镜头后使用）；"
+                        "roughness=粗糙度样本比对（分区 + 最近邻，**不报 Ra**）")
     p.add_argument("--image", help="测已有照片；不指定则相机现拍")
     p.add_argument("--ref-mm", type=float,
                    help="卡尺真值(mm)，用于标定**机位**的换算系数（会写回 models/rig.json）；"
@@ -894,6 +897,17 @@ def measure_rect(img: np.ndarray, args) -> RectResult:
     )
 
 
+def run_roughness_mode(args) -> None:
+    """CLI 的 --mode roughness：分区 + 最近邻，打印报告后返回（**不报 Ra**）。"""
+    img = grab_image(args, save_name="roughness_latest.jpg")
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    res = roughness.run_roughness_on_frame(gray, args)
+    for ln in res.lines:
+        print(ln)
+    if res.report_txt:
+        print(f"报告：{res.report_txt}")
+
+
 def main():
     args = build_parser().parse_args()
     # 参数放错模式时不静默忽略：它们都会写档案/改变读数，静默最危险。
@@ -908,7 +922,14 @@ def main():
                          "（厚度是同一台相机换侧视镜头的另一条测量）")
     if args.shape == "rect" and args.all_edges:
         raise SystemExit("--all-edges 只用于圆形模式（方形件固定就是那四条边）")
+    if args.mode == "roughness" and (args.ref_mm is not None or args.thickness is not None
+                                     or args.side_ref_mm is not None
+                                     or args.side_mm_per_px is not None):
+        raise SystemExit("--mode roughness 不用标定/厚度参数：它只做样本比对，不报 Ra")
     try:
+        if args.mode == "roughness":
+            run_roughness_mode(args)
+            return
         if args.mode == "thickness":
             run_thickness_mode(args)
             return

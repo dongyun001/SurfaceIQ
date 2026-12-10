@@ -11,7 +11,10 @@
 # 可选类型: "webcam"（USB/笔记本摄像头）| "hikvision"（海康工业相机）| "file"（调试用图片）
 CAMERA_TYPE = "hikvision"
 CAMERA_KWARGS = {
-    "sdk_path": r"E:\海康sadp\MVS\Development\Samples\Python\MvImport",
+    # 留空(None) = 自动探测。优先级：这里的显式路径 > MVCAM_SDK_PATH/MVS_SDK_PATH
+    # 环境变量 > MVS 默认安装位置 > 各固定盘 <盘>:\*\MVS\Development\Samples\Python\MvImport。
+    # 现场装完 MVS（勾选 Python SDK）就不用改这行；装在非默认位置时再填绝对路径或设环境变量。
+    "sdk_path": None,
     "exposure_us": 30000.0,      # 手动模式的固定曝光；自动标定只拿它当搜索起点
     "gain": 0,
     # 开机时按现场亮度自动标定曝光、标定完锁定（2026-10-07 加）。原因：固定 30ms
@@ -53,4 +56,20 @@ THICKNESS = {
     "edge_search_px": 24,     # 首次越阈后找梯度峰值的窗口（离焦时峰值才无偏）
     "tilt_max_deg": 0.5,      # 水平线允许的倾斜；超了告警
     "max_mad_px": 5.0,        # 每条边的离散度上限（MAD）
+}
+
+
+# ========== 粗糙度样本比对（0.3x 顶视 + 环光） ==========
+# 只回答「最像哪个参考样块 + 距离 + 是否超范围」，**不报 Ra 值**。
+# 参考库是人可读的 JSON（models/roughness_refs.json）；判定阈值 t_same/t_diff
+# 也放在那个 JSON 的 thresholds 里，避免两个真相源。
+ROUGHNESS = {
+    "cell_px": 256,          # 分区网格；0.3x 下约 1.6mm/格
+    "min_cells": 3,          # 小于 3 格的区域当碎片，不列
+    "hp_ks": 81,             # 去照明梯度的高通核
+    "scales": (5, 15, 45, 85),
+    "window_px": 512,        # 量刀纹间距的窗口
+    "fft_pad": 1024,
+    "mm_per_px": 0.00617,    # 0.3x 远心物方比例；与顶视 rig.json 不是同一个数
+    "refs_path": "models/roughness_refs.json",
 }
