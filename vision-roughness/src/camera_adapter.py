@@ -7,6 +7,7 @@
 
 切换相机：只需修改 src/config.py 的 CAMERA_TYPE / CAMERA_KWARGS。
 """
+import glob
 import os
 import sys
 from abc import ABC, abstractmethod
@@ -152,7 +153,16 @@ class HikvisionCamera(BaseCamera):
            只做尺寸测量，靠边缘不靠纹理。见 AGENTS.md §1。）
     """
 
+    # SDK 路径按优先级自动探测（见 _sdk_candidates）：显式配置 > 环境变量 >
+    # 固定候选 > 各盘符扫一层。DEFAULT_SDK_PATH 只是候选之一，不再是唯一答案。
     DEFAULT_SDK_PATH = r"C:\Program Files (x86)\MVS\Development\Samples\Python\MvImport"
+    SDK_MODULE_FILE = "MvCameraControl_class.py"
+    SDK_ENV_VARS = ("MVCAM_SDK_PATH", "MVS_SDK_PATH")
+    SDK_FIXED_CANDIDATES = (
+        DEFAULT_SDK_PATH,
+        r"C:\Program Files\MVS\Development\Samples\Python\MvImport",
+    )
+    SDK_GLOB = r"{drive}:\*\MVS\Development\Samples\Python\MvImport"
 
     def __init__(self, sdk_path: str = None, exposure_us: float = None,
                  gain: float = None, auto_exposure: bool = True,
@@ -168,25 +178,102 @@ class HikvisionCamera(BaseCamera):
         self._auto_max_us = auto_max_us
         self._auto_sat_max = float(auto_sat_max)
         self.exposure_us = exposure_us          # 最终生效值（自动标定后会更新）
-        self._mv = self._import_sdk(sdk_path or self.DEFAULT_SDK_PATH)
+        self._mv = self._import_sdk(sdk_path)
         self._open(exposure_us, gain)
 
-    @staticmethod
-    def _import_sdk(sdk_path: str):
+    @classmethod
+    def _looks_like_sdk(cls, path) -> bool:
+        """目录下是否有 SDK 入口模块（比"目录存在"准）。"""
+        return bool(path) and os.path.isfile(os.path.join(path, cls.SDK_MODULE_FILE))
+
+    @classmethod
+    def _sdk_candidates(cls, explicit: str = None):
+        """按优先级产出候选路径（已规范化、去重）。
+
+        顺序：显式配置 > MVCAM_SDK_PATH/MVS_SDK_PATH > MVS 默认位置 > 各固定盘扫一层。
+        现场换电脑不需要改代码：装完 MVS（勾 Python SDK）就能自动找到；装在非默认
+        位置时设环境变量即可。
+        """
+        seen = set()
+
+        def norm(p):
+            if not p:
+                return None
+            try:
+                p = os.path.abspath(os.path.expandvars(os.path.expanduser(str(p))))
+            except (OSError, ValueError):
+                return None
+            if p in seen:
+                return None
+            seen.add(p)
+            return p
+
+        p = norm(explicit)
+        if p:
+            yield p
+        for name in cls.SDK_ENV_VARS:
+            p = norm(os.environ.get(name))
+            if p:
+                yield p
+        for cand in cls.SDK_FIXED_CANDIDATES:
+            p = norm(cand)
+            if p:
+                yield p
+        # 只扫固定盘的一层（C:\*\MVS\...），避免把网络盘/光驱拖进来。
+        for drive in "CDEFGH":
+            try:
+                hits = glob.glob(cls.SDK_GLOB.format(drive=drive))
+            except OSError:
+                continue
+            for hit in hits:
+                p = norm(hit)
+                if p:
+                    yield p
+
+    @classmethod
+    def _resolve_sdk_path(cls, explicit: str = None):
+        """返回 (sdk_path | None, 尝试过的路径列表)。"""
+        tried = []
+        for path in cls._sdk_candidates(explicit):
+            tried.append(path)
+            if cls._looks_like_sdk(path):
+                return path, tried
+        return None, tried
+
+    @classmethod
+    def _import_sdk(cls, sdk_path: str = None):
         """导入海康 MVS Python SDK；失败时给出操作指引。"""
-        if sdk_path not in sys.path:
-            sys.path.insert(0, sdk_path)
+        path, tried = cls._resolve_sdk_path(sdk_path)
         _add_mvs_runtime_to_dll_path()
+        if path is None:
+            raise RuntimeError(
+                "找不到海康 MVS Python SDK（MvCameraControl_class.py）\n"
+                "请按以下步骤处理：\n"
+                "  1. 安装海康机器人 MVS 软件（安装时勾选 Python SDK）；\n"
+                "  2. 装在非默认位置时，在 config.py 的 CAMERA_KWARGS 里填 sdk_path，\n"
+                "     或设置环境变量 MVCAM_SDK_PATH / MVS_SDK_PATH；\n"
+                "  3. 该目录下应同时有 MvCameraControl_class.py 与 CameraParams_header.py。\n"
+                "已尝试的路径：\n" + "\n".join(f"  {p}" for p in (tried or ["（无）"]))
+            )
+        if sdk_path:
+            # 显式配了但里面没有 SDK：说明配置过期或指错目录，别静默改道。
+            try:
+                explicit_norm = os.path.abspath(
+                    os.path.expandvars(os.path.expanduser(str(sdk_path))))
+            except (OSError, ValueError):
+                explicit_norm = str(sdk_path)
+            if explicit_norm != path:
+                print(f"[camera] 配置的 sdk_path 里没有 {cls.SDK_MODULE_FILE}，"
+                      f"已自动改用：{path}", file=sys.stderr)
+        if path not in sys.path:
+            sys.path.insert(0, path)
         try:
             import MvCameraControl_class as mv
         except ImportError as e:
             raise RuntimeError(
-                f"找不到海康 MVS Python SDK（{e}）\n"
-                "请按以下步骤处理：\n"
-                "  1. 安装海康机器人 MVS 软件（安装时勾选 Python SDK）；\n"
-                "  2. 确认 MvCameraControl_class.py 的实际位置（通常在\n"
-                f"     {HikvisionCamera.DEFAULT_SDK_PATH}）；\n"
-                "  3. 若路径不同，在 config.py 的 CAMERA_KWARGS 中设置 sdk_path。"
+                f"找到 SDK 目录但导入失败（{e}）：{path}\n"
+                "  该目录下应同时有 MvCameraControl_class.py 与 CameraParams_header.py 等文件；\n"
+                "  请确认 MVS 安装完整（含 Python SDK 组件）。"
             )
         return mv
 
