@@ -811,18 +811,19 @@ class MeasureWindow:
             self._set_status("厚度未标定", COLOR_BUSY)
         else:
             self._set_status("厚度失败", COLOR_NG)
-        if r.mm is not None:
+        if r.ok and r.mm is not None:
             self.lbl_thick.config(text=f"{r.mm:.3f}", fg=COLOR_TEXT)
-        elif r.px is not None:
+        elif r.ok and r.px is not None:
             self.lbl_thick.config(text=f"{r.px:.0f}(px)", fg=COLOR_MUTED)
         else:
             self.lbl_thick.config(text="—", fg=COLOR_MUTED)
 
         if r.ok:
-            detail = (f"顶面 y={r.part_y:.1f}  台面 y={r.base_y:.1f}px"
-                      f"（{r.px:.1f}px）\n"
-                      f"倾斜 {r.part_tilt_deg:+.2f}°/{r.base_tilt_deg:+.2f}°"
-                      f"  MAD {max(r.part_mad_px, r.base_mad_px):.1f}px")
+            detail = (f"上沿 y={r.top_y:.1f}  下沿 y={r.bottom_y:.1f}px"
+                      f"（band {r.px:.1f}px）\n"
+                      f"倾斜 {r.top_tilt_deg:+.2f}°/{r.bottom_tilt_deg:+.2f}°"
+                      f"  MAD {max(r.top_mad_px, r.bottom_mad_px, r.band_mad_px):.1f}px  "
+                      f"step {r.top_step:.0f}/{r.bottom_step:.0f}")
         else:
             detail = r.note or "厚度测量失败"
         self.lbl_thick_detail.config(text=detail, fg=COLOR_TEXT if r.ok else COLOR_NG)

@@ -494,10 +494,22 @@ class HikvisionCamera(BaseCamera):
             elif info.enPixelType == mv.PixelType_Gvsp_RGB8_Packed:
                 img = np.frombuffer(data, dtype=np.uint8).reshape(info.nHeight, info.nWidth, 3)
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+            elif info.enPixelType == mv.PixelType_Gvsp_YUV422_YUYV_Packed:
+                # 有些相机（或被 MVS 改过格式）只给 YUV422 YUYV：每 2 像素 4 字节
+                # （Y0 U Y1 V）。尺寸测量只需要亮度，取偶数字节 Y 当灰度用，转成 BGR
+                # 满足下游契约；不用要求相机支持 Mono8/BGR8，也不依赖 MVS 设置。
+                h, w = int(info.nHeight), int(info.nWidth)
+                buf = np.frombuffer(data, dtype=np.uint8)
+                if buf.size < h * w * 2:
+                    raise RuntimeError(
+                        f"YUV422 帧长度不足: {buf.size} < {h * w * 2}（{w}x{h}）"
+                    )
+                y = buf[0::2][:h * w].reshape(h, w)
+                img = cv2.cvtColor(y, cv2.COLOR_GRAY2BGR)
             else:
                 raise RuntimeError(
                     f"暂不支持的海康相机像素格式: 0x{info.enPixelType:08x}\n"
-                    "请在 MVS 客户端把 Pixel Format 改为 Mono8（黑白）或 BGR8/RGB8（彩色）。"
+                    "请在 MVS 客户端把 Pixel Format 改为 Mono8（黑白）、BGR8/RGB8 或 YUV422_YUYV。"
                 )
             return self._ensure_bgr(img.copy())
         finally:

@@ -133,9 +133,11 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
   `--thickness 14.4` 时回归门 ① 仍是 `2022.9px / 88.155mm`，② 是 `2846.9px / 124.062mm`；
   `--thickness 6.5` 时 ② 是 `2846.9px / 125.729mm`。126mm@6.5 → **126.11**（±0.2mm，
   仓库没有该帧，按设计决策记录 §16 的 px 解析验证）。
-- 厚度几何用合成侧影自检：1600×1200、顶面 300 / 台面 900、σ=3 模糊 → `px=600.0、mm=6.000`
-  （配 `--side-mm-per-px 0.01`）；只有台面、或零件占满整幅看不到台面线，必须**报失败**；
-  顶面倾斜 0.68° 必须告警。真实侧视图到位后按 `--side-ref-mm` 量块值重标，并补一张夹具图。
+- 厚度几何用合成「亮–暗–亮 / 暗–亮–暗」带自检（1600×1200、带 300~900、σ=3 模糊）：
+  暗带与亮带都 `px=600.0、mm=6.000`（配 `--side-mm-per-px 0.01`）；带内亮台阶（500~650）
+  不打断 band；顶面出画、下沿无对比、低对比（step<40）、细带、倾斜 >2° 必须**报失败**，
+  不编厚度。真实侧视图到位后按 `--side-ref-mm` 量块值重标（10mm 量块：0.3x≈1621px /
+  0.2x≈1081px），并补一张夹具图。
 - `--ref-mm` 与 `--thickness` 同时给时，系数按基准高度归一化再存盘（标定帧仍读真值）；
   不要手算、不要手改。
 
@@ -203,13 +205,15 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
   软件高度模型在 `rig.json.height_model`，2026-11-03 起 `enabled=true`，但**只有拿到厚度
   才生效**（`--thickness` 或厚度缓存）；拿不到就只报基准系数并告警。
 - **顶视 `mm_per_px` 与侧视 `height_model.side.mm_per_px` 是两个数**：一个顶视、一个
-  0.3x 远心侧视（约 0.0115mm/px）。混用会让毫米读数静默偏一大截；侧视常数只在侧视
-  相机/工装动了之后重标。
+  侧视远心（0.3x → 6.17µm/px；0.2x → 9.25µm/px，以 10mm 量块标定为准，别按倍率假定）。
+  混用会让毫米读数静默偏一大截；侧视常数只在侧视相机/工装动了之后重标。
 - **厚度缓存有 30 分钟有效期**（`debug/thickness_latest.json`）：换零件忘了重测厚度，
   超过有效期就拒绝补偿。**不要为了"总是补上"把有效期调得很大**——那等于把上一件的
   厚度套到下一件。
-- **侧视边位置取梯度峰值，不取"首次越过阈值"**：离焦时两条边的首次越阈外移量不同，
-  厚度会带系统偏差（合成图实测 6px）。
+- **侧视厚度取同列上下沿 band**：上沿=整体最高顶面（上方必须是背景），下沿=零件/平台线
+  （下方必须是平台/背景）；中间台阶/倒角不算。上沿上方/下沿下方对比不足、有效列 <50%、
+  倾斜 >2° 直接判失败（`min_step` / `min_valid_ratio` / `tilt_fail_deg`），别拿失败帧的
+  px 当厚度。
 - **厚度是"顶面高度"的代理**：零件下面垫了东西时，模型输入要用顶面高度而不是零件厚度；
   报告会打印这个前提，别把读数当纯厚度真值。
 - **孔径/内圈的偏差是无量纲比值，改系数救不了**：若检出的是"外圈半径的某个比例"变了，
@@ -229,7 +233,8 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
   `auto_target`，再按削顶占比 `auto_sat_max` 往下收一点——**亮金属过曝会让边缘往内偏**，
   实测孔壁比 0.630→0.618；**开机因此多等几秒**；要严格复现历史读数就 `auto_exposure=False`）。
 - **相机接入抽象层**：`src/camera_adapter.py`（`webcam` / `file` / `hikvision` 三实现，
-  工厂函数 `create_camera()`），海康 DLL 搜索路径由它自动补。
+  工厂函数 `create_camera()`），海康 DLL 搜索路径由它自动补。像素格式支持 Mono8 / BGR8 /
+  RGB8 / **YUV422_YUYV**（相机被 MVS 改成 YUV 时取偶数字节 Y 当灰度，不依赖 MVS 设置）。
 - **几何内核**：`src/fit_ellipse_ring.py`（**只剩几何**，不含任何业务语义）。
   - `find_edge_points(gray, cx, cy, r_lo, r_hi, polarity, min_grad, mode=...)`：沿射线找亚像素边
     （`mode="steepest"` 取窗口内最陡梯度；`"outer_first"` 从外往里找第一条）。
@@ -292,7 +297,7 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
   **不确定度 ±1.4%**：同机位两个零件反推系数实测差 1.40%，原因是外缘是一条有厚度的带。
 - **外圈定位失败时要说清原因**：`measure_ring.locate_fail_hint` 区分「画面太暗」/「画面过曝」/
   「其他」，别退回成一句笼统的「检查对焦、光照、零件是否在画面中心」。
-- **侧视厚度**：`src/thickness.py`（逐列找边 + 两电平聚类 + 缓存）；入口是
+- **侧视厚度**：`src/thickness.py`（同列上/下沿 band + 缓存）；入口是
   `measure_ring --mode thickness`（CLI）与 GUI 的「测厚度」按钮。侧视常数在
   `rig.json.height_model.side`，**与顶视 `mm_per_px` 分名字空间**；厚度缓存
   `debug/thickness_latest.json` 30 分钟有效。外径测量在 `resolve_thickness` 读厚度、

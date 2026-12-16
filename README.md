@@ -87,7 +87,7 @@ venv\Scripts\python.exe src\measure_ring.py                          # 相机现
 venv\Scripts\python.exe src\measure_ring.py --image <图片路径>        # 测已有照片（图放 data/captures/）
 venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_20261023_032001.jpg --ref-mm 88.28   # 标定机位
 venv\Scripts\python.exe src\measure_ring.py --image data\captures\<图>.jpg --ref-mm 88.28  # 标定机位
-venv\Scripts\python.exe src\measure_ring.py --mode thickness --side-ref-mm 9.0   # 标定侧视厚度（量块）
+venv\Scripts\python.exe src\measure_ring.py --mode thickness --side-ref-mm 10.0  # 标定侧视厚度（量块）
 venv\Scripts\python.exe src\measure_ring.py --mode thickness                     # 侧视测厚度（写缓存）
 venv\Scripts\python.exe src\measure_ring.py --image <图> --thickness 6.5         # 外径 + 高度补偿
 venv\Scripts\python.exe src\measure_ring.py --shape rect --image data\captures\fixture_rect_900px.jpg  # 方形件
@@ -134,30 +134,37 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\<图>.jpg --re
 
 ## 厚度测量（侧视，0.3x 远心）
 
-**同一台相机换 0.3x 远心镜头**，从侧面拍零件（背光 / 亮背景），量「零件顶面 → 基准台面」
-的像素差，乘侧视 mm/px。它是**另一条测量**，和同心边/孔分开；一台相机换镜头，
-做不到同时取两个视角。
+**同一台相机换侧视远心镜头**，从侧面拍零件：每列取**零件上沿（整体最高顶面）**和**下沿
+（零件/平台线）**，厚度 = 下沿 − 上沿（band），乘侧视 mm/px。它是**另一条测量**，和同心边/孔分开；
+一台相机换镜头，做不到同时取两个视角。零件可以占满 0.3x 视场（24.8×18.7mm），不需要旁边露台面线；
+中间台阶/倒角不算，厚度取最高顶面到平台线。
 
 ```bash
-# 1) 标定侧视系数（量块 9mm 面；真值必须来自量块/卡尺，不许用标称直径）
-venv\Scripts\python.exe src\measure_ring.py --mode thickness --side-ref-mm 9.0
+# 1) 标定侧视系数（量块 10mm 面；真值必须来自量块/卡尺，不许用标称直径）
+venv\Scripts\python.exe src\measure_ring.py --mode thickness --side-ref-mm 10.0
 # 2) 测厚度（写 debug/thickness_latest.json，30 分钟内有效）
 venv\Scripts\python.exe src\measure_ring.py --mode thickness
 # 3) 换回顶视镜头，外径测量自动读缓存并补偿；也可临时指定
 venv\Scripts\python.exe src\measure_ring.py --image <图> --thickness 6.5
 ```
 
-GUI 里是「测厚度」按钮；测完显示厚度、顶面/台面位置、倾斜与 MAD，调试图在
+GUI 里是「测厚度」按钮；测完显示厚度、上沿/下沿、band、倾斜、MAD、step，调试图在
 `debug/thickness_debug.jpg`，文字报告在 `debug/厚度报告_*.txt`。
 
 ⚠️ **镜头是拆装的**：换回顶视镜头后，顶视 `mm_per_px` 可能变（焦面/倍率），
 要按 `--ref-mm` 重标一次；侧视 mm/px 只在侧视相机/工装动了之后重标。
 
-**现场要求**：相机水平（纯侧视）、台面线在零件旁边露出、背光（或暗底亮件，改
-`config.THICKNESS.polarity`）。看不到两条水平边时**直接报失败**，不会编一个厚度；
-顶面/台面线倾斜超过 0.5° 会告警。厚度量的是**侧影顶面边**，外缘倒角会让读数略小于
-图纸厚度，可用 `--side-offset-mm` 按卡尺真值校正。0.3x 远心的尺度不随物距变，
-所以轻微离焦不改变比例，但会加噪。
+**现场要求**：
+
+- 零件坐在平台上；**近侧 rim 对到镜头前端 110mm**（用固定挡块/基准面；换不同直径的件都顶同一处）；
+- **上沿上方要有对比**（暗零件→亮背景/背光），**下沿下方要有平台线**（暗零件→白色哑光平台/白纸；
+  亮零件反过来：暗背景 + 暗平台，改 `config.THICKNESS.polarity`）；
+- 相机水平（纯侧视）、上/下沿线水平；上沿上方/下沿下方对比不足、有效列 <50%、倾斜 >2° 会**直接报失败**，
+  不编厚度；step <100 会告警（验收要求边缘对比 >100）；
+- 厚度量的是侧影上沿到下沿，外缘倒角/台阶会让读数略偏，可用 `--side-offset-mm` 按同族零件卡尺真值校正；
+- 侧视倍率以量块标定为准：10mm 量块 0.3x≈1621px / 0.2x≈1081px，`side.mm_per_px` 应落在
+  0.0060~0.0063（0.3x）或 0.0090~0.0095（0.2x）。远心只保证同一 WD 下比例不变，**19mm 的直径差
+  要用挡块/滑台让两件近侧 rim 都到 110mm**，不要把 19mm 交给远心范围去扛。
 
 **高度补偿**（`models/rig.json.height_model`，2026-11-03 起 `enabled=true`）：
 
@@ -356,7 +363,7 @@ SurfaceIQ/
 │   ├── src/
 │   │   ├── gui_ring.py          测量窗口（大字读数 + 实时取景画面 + 中文报错翻译）
 │   │   ├── measure_ring.py      测量主逻辑（CLI 与 GUI 共用同一份结果）
-│   │   ├── thickness.py         侧视厚度（逐列找边 + 两电平聚类 + 厚度缓存）
+│   │   ├── thickness.py         侧视厚度（同列上/下沿 band + 厚度缓存）
 │   │   ├── fit_ellipse_ring.py  检测管线（射线亚像素边缘 + 椭圆鲁棒拟合）
 │   │   ├── camera_adapter.py    相机抽象层（webcam / file / hikvision）
 │   │   ├── config.py            相机配置 —— 换相机唯一改动点

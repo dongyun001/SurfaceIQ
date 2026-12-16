@@ -47,15 +47,21 @@ THICKNESS = {
 
     # ---- 侧视几何（换镜头 / 换工装后按现场复核） ----
     "roi": None,              # (x0, x1) 列范围；None = 全宽
-    # dark_part = 亮背景、暗零件/台面（背光）；bright_part = 暗背景、亮零件
+    # dark_part = 暗零件、亮背景 + 亮平台线（背光/白平台）；
+    # bright_part = 亮零件（均匀亮的侧面）、暗背景 + 暗平台
     "polarity": "dark_part",
     "smooth_sigma": 1.5,
     "min_grad": 0.0,          # 0 = 按图自适应；背光很弱时可手填
-    "min_profiles": 20,       # 顶面/台面各自至少这么多列
-    "min_gap_px": 80.0,       # 两条边至少差这么多像素（0.0115mm/px 约 0.9mm）
+    "min_profiles": 20,       # 至少这么多列同时找到上/下沿
+    "min_valid_ratio": 0.5,   # 有效列至少占 ROI 的比例（零件占满 0.3x 视场时应接近全宽）
+    "min_band_px": 80.0,      # band 最小高度（6.17µm/px 约 0.49mm）
+    "max_band_px": 0.0,       # 0 = 按画面高度 0.95 倍；超过就认为零件出画/带子找错
+    "min_step": 40.0,         # 上沿上方/下沿下方与带内的最小亮度差（灰阶）
+    "warn_step": 100.0,       # 低于这个只告警（验收要求边缘对比 >100）
     "edge_search_px": 24,     # 首次越阈后找梯度峰值的窗口（离焦时峰值才无偏）
-    "tilt_max_deg": 0.5,      # 水平线允许的倾斜；超了告警
-    "max_mad_px": 5.0,        # 每条边的离散度上限（MAD）
+    "tilt_max_deg": 0.5,      # 上/下沿线允许的倾斜；超了告警
+    "tilt_fail_deg": 2.0,     # 超过这个直接失败（1/cos 误差不可忽略）
+    "max_mad_px": 5.0,        # 边/带高的离散度上限（MAD）
 }
 
 
