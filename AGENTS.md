@@ -25,7 +25,7 @@
   确有必要也要说清**为什么不能改现有的那个文件**。
 - **「现有文件是车间在用的入口」不是免改理由**——该改就改，但改法要先让用户拍板。
 - **动手前先读现有实现**，确认要加的能力是不是已经被别的文件实现了（`gui_ring.py` /
-  `capture_demo.py` 这类并列工具很容易功能重叠）。
+  `capture_single.py` 这类并列脚本很容易功能重叠）。
 - 用户否决、或你没把握时：**停下来问，不要先写完再解释**。
 
 两条真实教训（细节见 git history）：① 曾经为了"不动车间在用的 `gui_ring.py`"另写了`gui_live.py`，
@@ -56,7 +56,7 @@
 - **解释器**：必须 `vision-roughness\venv\Scripts\python.exe`（3.11.9 / cv2 5.0.0 / numpy 2.4.6）。
   系统 Python 没有 cv2。
 - **cwd 必须是 `vision-roughness/`**：`models/`、`debug/`、`data/captures` 全是相对 cwd 的
-  `Path`（`measure_ring.py` 顶部的 `PROFILE_PATH` / `DEBUG_DIR`），且该文件用
+  `Path`（`measure_ring.py` 顶部的 `RIG_PATH` / `DEBUG_DIR`），且该文件用
   `sys.path.insert(0, "src")` 找同目录模块。
 - **cwd 报错的正确读法**：在仓库根跑 `vision-roughness\src\measure_ring.py` 会报「找不到型号档案」——
   **档案其实存在**，先查 cwd。GUI 不受影响（`gui_ring.py` 的 `main()` 里 `os.chdir(PROJECT_ROOT)`）。
@@ -125,7 +125,7 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
 
 **厚度 / 高度补偿（2026-11-03 起）**：
 
-- 厚度是**另一条测量**（同一台相机换 0.3x 远心侧视），不在这两条回归门里。回归门只要求
+- 厚度是**另一条测量**（同一台相机换侧视远心；0.3x/0.2x 以 10mm 量块确认），不在这两条回归门里。回归门只要求
   **px 逐字符不变**，以及**没有厚度时 mm 也不变**——跑门前确认 `debug/thickness_latest.json`
   不存在（或已过期），否则加 `--no-height`；别让上一件的厚度混进回归。
 - 模型算术必须能复现（`height_model.enabled=true`，参数见设计决策记录 §16）：
@@ -136,8 +136,15 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
 - 厚度几何用合成「亮–暗–亮 / 暗–亮–暗」带自检（1600×1200、带 300~900、σ=3 模糊）：
   暗带与亮带都 `px=600.0、mm=6.000`（配 `--side-mm-per-px 0.01`）；带内亮台阶（500~650）
   不打断 band；顶面出画、下沿无对比、低对比（step<40）、细带、倾斜 >2° 必须**报失败**，
-  不编厚度。真实侧视图到位后按 `--side-ref-mm` 量块值重标（10mm 量块：0.3x≈1621px /
-  0.2x≈1081px），并补一张夹具图。
+  不编厚度。侧视硬件（背光 + 白平台线 + 量块）到位后按 `--side-ref-mm` 量块值重标
+  （10mm 量块：0.3x≈1621px / 0.2x≈1081px），并补一张夹具图。
+- 自检（不接相机）：`venv\Scripts\python.exe src\measure_ring.py --self-test` → 9/9 通过
+  （合成带 + 顶面出画/下沿无对比/低对比/细带/倾斜失败 + 高度模型算术）；改厚度或高度模型后必跑。
+  标定后用 `_side_calib_sanity` 打印倍率自检（10mm 量块落在 0.3x 0.0060~0.0063 或
+  0.2x 0.0090~0.0095；不在范围只告警、不写错系数）。
+- 连拍重复性：`--mode thickness --repeat N`（**同一相机会话**、曝光锁定/`--exposure-us` 固定后
+  N 帧取中位；有效帧须过半，否则失败）；报告打印 px/mm 极差。`--image` 时对同一张图重复 N 次
+  （确定性检查，极差应为 0）。
 - `--ref-mm` 与 `--thickness` 同时给时，系数按基准高度归一化再存盘（标定帧仍读真值）；
   不要手算、不要手改。
 
@@ -297,8 +304,10 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
   **不确定度 ±1.4%**：同机位两个零件反推系数实测差 1.40%，原因是外缘是一条有厚度的带。
 - **外圈定位失败时要说清原因**：`measure_ring.locate_fail_hint` 区分「画面太暗」/「画面过曝」/
   「其他」，别退回成一句笼统的「检查对焦、光照、零件是否在画面中心」。
-- **侧视厚度**：`src/thickness.py`（同列上/下沿 band + 缓存）；入口是
-  `measure_ring --mode thickness`（CLI）与 GUI 的「测厚度」按钮。侧视常数在
+- **侧视厚度**：`src/thickness.py`（同列上/下沿 band + `aggregate` 连拍中位 + 缓存）；
+  入口是 `measure_ring --mode thickness [--repeat N] [--exposure-us]`（CLI）与 GUI 的
+  「测厚度」按钮；无相机自检 `measure_ring --self-test`（合成 band + 高度模型算术）。
+  标定后用 `_side_calib_sanity` 做倍率自检（只告警）。侧视常数在
   `rig.json.height_model.side`，**与顶视 `mm_per_px` 分名字空间**；厚度缓存
   `debug/thickness_latest.json` 30 分钟有效。外径测量在 `resolve_thickness` 读厚度、
   `resolve_ratio` 应用 `height_model`（只改毫米，不动 px）。**一台相机换镜头，不能同时
@@ -321,7 +330,7 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
 - **调参前必须先看数据**，按此顺序跑诊断脚本（cwd 同上，传图片路径）：
   `explore_ring.py` → `ray_ring.py` → `concentric.py`（列全部边+强度）。
   **不要凭直觉改阈值。**
-- 采集：`capture_single.py`（无窗口连拍）/ `capture_demo.py`（带预览手动采图）。
+- 采集：`capture_single.py`（无窗口连拍）。
 
 ## 7. 约定与提交风格
 

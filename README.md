@@ -89,6 +89,8 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\capture_202610
 venv\Scripts\python.exe src\measure_ring.py --image data\captures\<图>.jpg --ref-mm 88.28  # 标定机位
 venv\Scripts\python.exe src\measure_ring.py --mode thickness --side-ref-mm 10.0  # 标定侧视厚度（量块）
 venv\Scripts\python.exe src\measure_ring.py --mode thickness                     # 侧视测厚度（写缓存）
+venv\Scripts\python.exe src\measure_ring.py --mode thickness --repeat 5          # 同一会话连拍 5 帧取中位（打印极差）
+venv\Scripts\python.exe src\measure_ring.py --self-test                         # 不接相机自检（合成 band + 高度模型）
 venv\Scripts\python.exe src\measure_ring.py --image <图> --thickness 6.5         # 外径 + 高度补偿
 venv\Scripts\python.exe src\measure_ring.py --shape rect --image data\captures\fixture_rect_900px.jpg  # 方形件
 ```
@@ -102,7 +104,7 @@ venv\Scripts\python.exe src\measure_ring.py --shape rect --image data\captures\f
 |---|---|
 | `--image <路径>` | 测已有照片；不指定则相机现拍 |
 | `--shape circle\|rect` | `circle`=圆形件（默认，列同心边）；`rect`=方形/矩形件（四条边，按对边距出宽高） |
-| `--mode diameter\|thickness` | `diameter`=同心边/孔（默认）；`thickness`=侧视厚度（同一台相机换 0.3x 远心） |
+| `--mode diameter\|thickness\|roughness` | `diameter`=同心边/孔（默认）；`thickness`=侧视厚度（同一台相机换侧视远心）；`roughness`=粗糙度样本比对（不报 Ra） |
 | `--ref-mm <mm>` | 卡尺真值，用于标定**机位**的 mm/px（写回 `models/rig.json`）；**圆形=外径，方形=长边** |
 | `--mm-per-px <系数>` | 临时指定换算系数，不写回档案 |
 | `--thickness <mm>` | 本次零件厚度/顶面高度，用于高度补偿；优先于厚度缓存 |
@@ -110,6 +112,9 @@ venv\Scripts\python.exe src\measure_ring.py --shape rect --image data\captures\f
 | `--side-ref-mm <mm>` | 厚度标定：量块真值高度（写回 `height_model.side`） |
 | `--side-mm-per-px <系数>` | 临时指定侧视系数，不写回档案 |
 | `--side-offset-mm <mm>` | 厚度偏置校正（倒角/取边偏置），默认用档案值 |
+| `--repeat <N>` | 厚度模式同一会话连拍 N 帧取中位（默认 1；曝光锁定，报告打印 px/mm 极差；有效帧须过半） |
+| `--exposure-us <µs>` | 厚度模式用固定曝光且不跑自动曝光（连拍/标定重复性用） |
+| `--self-test` | 不接相机：合成厚度 band + 高度模型算术自检（9 项，失败退出码 1） |
 
 > 没有 `--profile` / `--spec-*` / `--tol` 了：**不命名就不判 OK/NG**，标称值请人工对照图纸。
 
@@ -132,11 +137,11 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\<图>.jpg --re
 这正是"不建档"的既定代价——档案里"每个型号各存一个系数"本质上是在给这 1.4% 打补丁。
 
 
-## 厚度测量（侧视，0.3x 远心）
+## 厚度测量（侧视远心，0.3x / 0.2x 以量块标定为准）
 
 **同一台相机换侧视远心镜头**，从侧面拍零件：每列取**零件上沿（整体最高顶面）**和**下沿
 （零件/平台线）**，厚度 = 下沿 − 上沿（band），乘侧视 mm/px。它是**另一条测量**，和同心边/孔分开；
-一台相机换镜头，做不到同时取两个视角。零件可以占满 0.3x 视场（24.8×18.7mm），不需要旁边露台面线；
+一台相机换镜头，做不到同时取两个视角。零件可以占满视场（0.3x 24.8×18.7mm；0.2x 37.2×28.1mm），不需要旁边露台面线；
 中间台阶/倒角不算，厚度取最高顶面到平台线。
 
 ```bash
@@ -144,12 +149,20 @@ venv\Scripts\python.exe src\measure_ring.py --image data\captures\<图>.jpg --re
 venv\Scripts\python.exe src\measure_ring.py --mode thickness --side-ref-mm 10.0
 # 2) 测厚度（写 debug/thickness_latest.json，30 分钟内有效）
 venv\Scripts\python.exe src\measure_ring.py --mode thickness
+# 2b) 同一会话连拍 5 帧取中位（曝光锁定，报告打印 px/mm 极差；--exposure-us 可固定曝光）
+venv\Scripts\python.exe src\measure_ring.py --mode thickness --repeat 5
 # 3) 换回顶视镜头，外径测量自动读缓存并补偿；也可临时指定
 venv\Scripts\python.exe src\measure_ring.py --image <图> --thickness 6.5
 ```
 
 GUI 里是「测厚度」按钮；测完显示厚度、上沿/下沿、band、倾斜、MAD、step，调试图在
 `debug/thickness_debug.jpg`，文字报告在 `debug/厚度报告_*.txt`。
+
+**自检（不接相机）**：`venv\Scripts\python.exe src\measure_ring.py --self-test`，跑 9 项：
+合成亮/暗带 600px→6.000mm、带内台阶不打断、顶面出画/下沿无对比/低对比/细带/倾斜失败、
+高度模型算术 s(t)=mm_per_px×(1+k(t-t0))。连拍 `--repeat N` 要求有效帧过半，否则失败；
+`--image` 时对同一张图重复 N 次（确定性检查，极差应为 0）。标定后打印倍率自检：
+10mm 量块 0.3x 应≈1621px（0.0060~0.0063）、0.2x 应≈1081px（0.0090~0.0095），不在范围只告警。
 
 ⚠️ **镜头是拆装的**：换回顶视镜头后，顶视 `mm_per_px` 可能变（焦面/倍率），
 要按 `--ref-mm` 重标一次；侧视 mm/px 只在侧视相机/工装动了之后重标。
@@ -363,11 +376,10 @@ SurfaceIQ/
 │   ├── src/
 │   │   ├── gui_ring.py          测量窗口（大字读数 + 实时取景画面 + 中文报错翻译）
 │   │   ├── measure_ring.py      测量主逻辑（CLI 与 GUI 共用同一份结果）
-│   │   ├── thickness.py         侧视厚度（同列上/下沿 band + 厚度缓存）
+│   │   ├── thickness.py         侧视厚度（同列上/下沿 band + 连拍中位 + 缓存）
 │   │   ├── fit_ellipse_ring.py  检测管线（射线亚像素边缘 + 椭圆鲁棒拟合）
 │   │   ├── camera_adapter.py    相机抽象层（webcam / file / hikvision）
 │   │   ├── config.py            相机配置 —— 换相机唯一改动点
-│   │   ├── capture_demo.py      取景 + 空格手动采图（带预览窗口）
 │   │   ├── capture_single.py    单张采图（无窗口，连拍不覆盖）
 │   │   └── explore_ring.py / ray_ring.py / concentric.py
 │   │                            图像诊断与自检（见文末）

@@ -12,7 +12,7 @@ r"""侧视厚度：量「零件上沿 → 零件下沿（平台线）」的像�
     - 零件坐在平台上；上沿 = 整体最高顶面，下沿 = 零件/平台线（中间台阶/倒角不算）；
     - 相机纯侧视、水平；上沿上方是背景（暗零件→亮背景；亮零件→暗背景），
       下沿下方是平台线（建议白色哑光平台/白纸，亮零件则用暗平台）；
-    - 零件可以占满视场（0.3x 视场只有 24.8×18.7mm），不需要旁边台面线；
+    - 零件可以占满视场（0.3x 视场只有 24.8×18.7mm，0.2x 为 37.2×28.1mm），不需要旁边台面线；
     - 外缘倒角/台阶会让读数略偏，可用同族零件卡尺真值给 offset_mm。
 """
 from __future__ import annotations
@@ -38,7 +38,7 @@ DEFAULT_CFG = {
     "smooth_sigma": 1.5,
     "min_grad": 0.0,         # 0 = 按图自适应
     "min_profiles": 20,      # 至少这么多列同时找到上/下沿
-    "min_valid_ratio": 0.5,  # 有效列至少占 ROI 的比例（零件占满 0.3x 视场时应接近全宽）
+    "min_valid_ratio": 0.5,  # 有效列至少占 ROI 的比例（零件占满视场时应接近全宽）
     "min_band_px": 80.0,     # band 最小高度（6.17µm/px 约 0.49mm）
     "max_band_px": 0.0,      # 0 = 按画面高度 0.95 倍；超过就认为零件出画/带子找错
     "min_step": 40.0,        # 上沿上方/下沿下方与带内的最小亮度差（灰阶）
@@ -79,6 +79,13 @@ class ThicknessResult:
     debug_img: Optional[np.ndarray] = None
     debug_jpg: Optional[Path] = None
     report_txt: Optional[Path] = None
+    # 连拍（--repeat N）：同一相机会话、曝光锁定后 N 帧取中位，这里记录帧数与极差
+    frames: int = 1
+    frames_ok: int = 0
+    px_min: Optional[float] = None
+    px_max: Optional[float] = None
+    mm_min: Optional[float] = None
+    mm_max: Optional[float] = None
 
 
 # ---------------- 几何 ----------------
@@ -118,7 +125,7 @@ def _band_columns(gray: np.ndarray, cfg: dict):
         # 所以这个分位落在边的梯度尾部，再乘 0.15 能照顾到离焦的缓坡。
         min_grad = max(2.0, 0.15 * float(np.percentile(np.abs(d), 99.5)))
 
-    min_band = float(cfg.get("min_band_px", cfg.get("min_gap_px", 80.0)))
+    min_band = float(cfg.get("min_band_px", 80.0))
     max_band_cfg = float(cfg.get("max_band_px") or 0.0)
     min_step = float(cfg.get("min_step", 20.0))
     win = max(4, int(cfg.get("edge_search_px") or 24))
@@ -335,6 +342,70 @@ def measure_thickness(gray: np.ndarray, cfg: Optional[dict] = None,
     return res
 
 
+# ---------------- 连拍聚合 ----------------
+
+def aggregate(results: list) -> ThicknessResult:
+    """把同一会话连拍的多帧结果合成一次读数（中位 + 极差，不改单帧判定）。
+
+    有效帧必须过半（至少 ceil(N/2)）：只有一两帧凑巧成立时不给读数，
+    否则会把偶发成功当成稳定测量。失败时保留有效列最多的那帧做诊断。
+    """
+    if not results:
+        raise ValueError("aggregate 需要至少一帧结果")
+    n = len(results)
+    if n == 1:
+        r = results[0]
+        r.frames, r.frames_ok = 1, (1 if r.ok else 0)
+        return r
+
+    ok = [r for r in results if r.ok and r.px is not None]
+    need = max(1, (n + 1) // 2)
+    if len(ok) < need:
+        best = max(results, key=lambda r: (int(r.ok), r.n_valid, r.px or 0.0))
+        best.frames, best.frames_ok = n, len(ok)
+        if ok:
+            best.px_min = min(r.px for r in ok)
+            best.px_max = max(r.px for r in ok)
+        extra = f"连拍 {n} 帧只有 {len(ok)} 帧有效（要求 ≥{need} 帧）"
+        best.note = (best.note + "；" + extra) if best.note else extra
+        if best.ok:
+            best.ok = False
+        best.lines = format_report(best)
+        return best
+
+    def _med(vals):
+        return float(np.median([v for v in vals if v is not None]))
+
+    med_px = _med([r.px for r in ok])
+    base = min(ok, key=lambda r: abs(float(r.px) - med_px))
+    base.top_y = _med([r.top_y for r in ok])
+    base.bottom_y = _med([r.bottom_y for r in ok])
+    base.px = med_px
+    base.top_mad_px = _med([r.top_mad_px for r in ok])
+    base.bottom_mad_px = _med([r.bottom_mad_px for r in ok])
+    base.band_mad_px = _med([r.band_mad_px for r in ok])
+    base.top_tilt_deg = _med([r.top_tilt_deg for r in ok])
+    base.bottom_tilt_deg = _med([r.bottom_tilt_deg for r in ok])
+    base.top_grad = _med([r.top_grad for r in ok])
+    base.bottom_grad = _med([r.bottom_grad for r in ok])
+    base.top_step = _med([r.top_step for r in ok])
+    base.bottom_step = _med([r.bottom_step for r in ok])
+    base.n_valid = int(round(_med([r.n_valid for r in ok])))
+    base.n_columns = int(round(_med([r.n_columns for r in ok])))
+    base.frames, base.frames_ok = n, len(ok)
+    base.px_min, base.px_max = min(r.px for r in ok), max(r.px for r in ok)
+    mms = [r.mm for r in ok if r.mm is not None]
+    if len(mms) == len(ok) and mms:
+        base.mm = _med(mms)
+        base.mm_min, base.mm_max = min(mms), max(mms)
+    else:
+        base.mm = None
+        base.mm_min = base.mm_max = None
+    base.timestamp = max(r.timestamp for r in ok)
+    base.lines = format_report(base)
+    return base
+
+
 # ---------------- 输出 ----------------
 
 def format_report(res: ThicknessResult) -> list:
@@ -353,9 +424,11 @@ def format_report(res: ThicknessResult) -> list:
             L.append(f"诊断（不作读数）: 上沿 y={res.top_y:.1f}  下沿 y={res.bottom_y:.1f}px，"
                      f"band {res.px:.1f}px，有效列 {res.n_valid}/{res.n_columns}，"
                      f"step {res.top_step:.0f}/{res.bottom_step:.0f}")
+        if res.frames > 1:
+            L.append(f"连拍: {res.frames} 帧，有效 {res.frames_ok} 帧")
         L.append("提示: 侧视要看清零件的上沿和下沿——上沿上方是背景（暗零件→亮背景/背光；"
                  "亮零件→暗背景），下沿下方是平台线（暗零件→亮平台/白纸；亮零件→暗平台）。"
-                 "零件占满 0.3x 视场也可以，只要上/下沿都在画面里；中间台阶/倒角不算，"
+                 "零件占满视场也可以，只要上/下沿都在画面里；中间台阶/倒角不算，"
                  "厚度取最高顶面到平台线。")
         return L
 
@@ -372,6 +445,16 @@ def format_report(res: ThicknessResult) -> list:
              f"下沿 step {res.bottom_step:.0f} / grad {res.bottom_grad:.1f}")
     L.append(f"一致性: 有效列 {res.n_valid}/{res.n_columns}，band MAD {res.band_mad_px:.1f}px，"
              f"两线斜率差 {abs(res.top_tilt_deg - res.bottom_tilt_deg):+.2f}°")
+    if res.frames > 1:
+        if res.px is not None and res.px_min is not None:
+            line = (f"连拍: {res.frames} 帧，有效 {res.frames_ok} 帧；px 中位 {res.px:.1f}"
+                    f"（{res.px_min:.1f}~{res.px_max:.1f}，极差 {res.px_max - res.px_min:.1f}px）")
+            if res.mm is not None and res.mm_min is not None:
+                line += (f"；mm 中位 {res.mm:.3f}"
+                         f"（{res.mm_min:.3f}~{res.mm_max:.3f}，极差 {res.mm_max - res.mm_min:.3f}mm）")
+            L.append(line)
+        else:
+            L.append(f"连拍: {res.frames} 帧，有效 {res.frames_ok} 帧")
     if res.note:
         L.append(f"⚠️  {res.note}")
     L.append("前提: 零件坐在平台上；上沿=整体最高顶面，下沿=零件/平台线；中间台阶/倒角不算"
@@ -471,3 +554,71 @@ def read_cache(max_age_min: float = 30.0):
         return None, str(data.get("at", "")), (f"厚度缓存已过期（{age:.0f} 分钟前，"
                                                f"上限 {max_age_min:.0f} 分钟）")
     return mm, str(data.get("at", "")), ""
+
+
+# ---------------- 合成图自检（不接相机，部署/回归前用） ----------------
+
+def _synth_band_image(h: int = 1200, w: int = 1600, top=300, bot=900,
+                      polarity: str = "dark_part", step: float = 120.0,
+                      internal=None, below_same: bool = False,
+                      noise: float = 0.8, sigma: float = 3.0) -> np.ndarray:
+    """合成侧视「亮–暗–亮 / 暗–亮–暗」band 图（带 σ 模糊与轻微噪声，模拟离焦）。"""
+    dark = polarity == "dark_part"
+    bg = 200.0 if dark else 55.0
+    fg = bg - step if dark else bg + step
+    top_a = np.broadcast_to(np.asarray(top, np.float32), (w,))
+    bot_a = np.broadcast_to(np.asarray(bot, np.float32), (w,))
+    yy = np.arange(h, dtype=np.float32)[:, None]
+    mask = (yy >= top_a[None, :]) & (yy < bot_a[None, :])
+    img = np.where(mask, fg, bg).astype(np.float32)
+    if below_same:
+        img[yy >= bot_a[None, :]] = fg
+    if internal is not None:
+        y0, y1, delta = internal
+        img[y0:y1, :] += float(delta)
+    img = cv2.GaussianBlur(img, (0, 0), sigma)
+    rng = np.random.default_rng(0)
+    img += rng.normal(0.0, noise, img.shape)
+    return np.clip(np.rint(img), 0, 255).astype(np.uint8)
+
+
+def synthetic_self_test() -> list:
+    """合成图自检，返回 [(名称, 是否通过, 说明)]；不碰相机、不写档案。"""
+    out = []
+
+    def add(name, ok, detail=""):
+        out.append((name, bool(ok), detail))
+
+    base = {**DEFAULT_CFG, "mm_per_px": None}
+    for pol in ("dark_part", "bright_part"):
+        img = _synth_band_image(polarity=pol)
+        r = measure_thickness(img, {**base, "polarity": pol}, mm_per_px=0.01)
+        good = (r.ok and r.px is not None and abs(r.px - 600.0) <= 1.0
+                and r.mm is not None and abs(r.mm - 6.0) <= 0.02)
+        add(f"{pol} 合成带 600px→6.000mm", good,
+            f"ok={r.ok} px={r.px} mm={r.mm} note={r.note}")
+
+    img = _synth_band_image(internal=(500, 650, 90.0))
+    r = measure_thickness(img, base, mm_per_px=0.01)
+    add("带内亮台阶不打断 band", r.ok and r.px is not None and abs(r.px - 600.0) <= 1.0,
+        f"ok={r.ok} px={r.px} mm={r.mm}")
+
+    r = measure_thickness(_synth_band_image(top=0, bot=900), base, mm_per_px=0.01)
+    add("顶面出画必须失败", not r.ok, f"note={r.note}")
+
+    r = measure_thickness(_synth_band_image(below_same=True), base, mm_per_px=0.01)
+    add("下沿无对比必须失败", not r.ok, f"note={r.note}")
+
+    r = measure_thickness(_synth_band_image(step=30.0), base, mm_per_px=0.01)
+    add("低对比（step<40）必须失败", not r.ok, f"note={r.note}")
+
+    r = measure_thickness(_synth_band_image(bot=360), base, mm_per_px=0.01)
+    add("细带（<80px）必须失败", not r.ok, f"note={r.note}")
+
+    xs = np.arange(1600, dtype=np.float32)
+    tilt_top = 400.0 + xs * np.tan(np.radians(3.0))
+    img = _synth_band_image(top=tilt_top, bot=900)
+    r = measure_thickness(img, base, mm_per_px=0.01)
+    add("倾斜 >2° 必须失败", (not r.ok) and ("倾斜" in (r.note or "")),
+        f"note={r.note}")
+    return out

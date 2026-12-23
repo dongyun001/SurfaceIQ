@@ -12,12 +12,15 @@ r"""零件尺寸测量：**列出检出的一条条同心边**（不命名、不
     1) 图形界面（日常用，推荐）：双击项目里的 `测量.bat`
        - 相机已接：自动拍照 → 弹出结果窗口（标注图 + 清单）
        - 想测已有照片：把照片文件拖到 `测量.bat` 图标上
-       - 换上 0.3x 远心镜头后，点「测厚度」按钮走侧视厚度
+       - 换上侧视远心镜头后，点「测厚度」按钮走侧视厚度
     2) 命令行（标定 / 排错用）：项目根目录 vision-roughness/ 下
        python src\measure_ring.py --image data\captures\xxx.jpg
        python src\measure_ring.py --image <该机位的图> --ref-mm 88.28   # 标定机位系数
-       python src\measure_ring.py --mode thickness --side-ref-mm 9.0    # 标定侧视厚度系数
+       python src\measure_ring.py --mode thickness --side-ref-mm 10.0    # 标定侧视厚度系数
        python src\measure_ring.py --mode thickness                      # 测厚度（写缓存）
+       python src\measure_ring.py --mode thickness --repeat 5           # 同一会话连拍 5 帧取中位（打印极差）
+       python src\measure_ring.py --mode thickness --repeat 5 --exposure-us 30000  # 锁定曝光连拍
+       python src\measure_ring.py --self-test                           # 不接相机自检（合成 band + 高度模型）
        python src\measure_ring.py --image <图> --thickness 6.5          # 外径+高度补偿
 
 每次测量会在 debug\ 下存两份记录：measure_ring_debug.jpg（标注图）
@@ -26,7 +29,7 @@ r"""零件尺寸测量：**列出检出的一条条同心边**（不命名、不
 原理：
     mm/px 是「相机 + 镜头 + 高度 + 倾角 + 曝光」的函数，整台设备只存一份（models/rig.json）。
     ⚠️ 相机动了/零件高度变了/换镜头/改曝光，必须重新标定；不确定度约 ±1.4%
-    （同一机位两个零件反推系数差 1.40%，原因见计划文档：外缘是一条有厚度的带）。
+    （同一机位两个零件反推系数差 1.40%，原因见 `docs/设计决策记录.md` §12：外缘是一条有厚度的带）。
     没有系数时只输出像素——拿别的机位的系数印毫米数是错的，所以不做。
 
 检测管线（`concentric.list_concentric`）：
@@ -173,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", choices=["diameter", "thickness", "roughness"],
                    default="diameter",
                    help="diameter=同心边/孔（默认）；thickness=侧视厚度"
-                        "（同一台相机换 0.3x 远心镜头后使用）；"
+                        "（同一台相机换侧视远心镜头后使用）；"
                         "roughness=粗糙度样本比对（分区 + 最近邻，**不报 Ra**）")
     p.add_argument("--image", help="测已有照片；不指定则相机现拍")
     p.add_argument("--ref-mm", type=float,
@@ -191,6 +194,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="临时指定侧视 mm/px（不写回档案，测试用）")
     p.add_argument("--side-offset-mm", type=float,
                    help="厚度偏置校正(mm)；默认用档案里的值（倒角/取边偏置）")
+    p.add_argument("--repeat", type=int, default=1,
+                   help="厚度模式同一会话连拍 N 帧取中位（默认 1；曝光锁定后连拍，"
+                        "输出中位与极差；--image 时对同一张图重复 N 次验证确定性）")
+    p.add_argument("--exposure-us", type=float, default=None,
+                   help="厚度模式用固定曝光(µs)且不跑自动曝光（连拍/标定重复性用）")
+    p.add_argument("--self-test", action="store_true",
+                   help="不接相机：跑合成厚度 band 自检 + 高度模型算术自检（回归/部署前用）")
     p.add_argument("--all-edges", action="store_true",
                    help="连'弱边'一起列（仅圆形模式）。默认只列强边（+外缘）——弱边在低对比度件上"
                         "**不稳定**（实测连拍 5 帧条数在 11~15 之间跳、直径极差 7~11%%），"
@@ -306,7 +316,7 @@ def resolve_thickness(args):
     return t, f"厚度缓存（{at}，侧视）", ""
 
 
-# ---------------- 侧视厚度（同一台相机换 0.3x 远心镜头） ----------------
+# ---------------- 侧视厚度（同一台相机换侧视远心镜头） ----------------
 
 def load_side_calib() -> dict:
     return (_height_model().get("side") or {})
@@ -324,6 +334,58 @@ def save_side_calibration(mm_per_px: float, offset_mm: float, src: str) -> None:
     RIG_PATH.write_text(json.dumps(rig, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _side_calib_sanity(mm_per_px: float) -> str:
+    """标定后的自检提示：10mm 量块落在哪档倍率，不在预期范围就提醒查原因（不阻断）。"""
+    exp = (getattr(config, "THICKNESS", {}) or {}).get("expected_mm_per_px") or {}
+    hits = [name for name, (lo, hi) in exp.items() if float(lo) <= mm_per_px <= float(hi)]
+    px10 = 10.0 / mm_per_px if mm_per_px > 0 else 0.0
+    if hits:
+        return (f"倍率自检: 10mm 量块≈{px10:.0f}px → {mm_per_px:.6f} mm/px，"
+                f"落在 {'/'.join(hits)} 预期范围（正常）")
+    exp_txt = " / ".join(f"{k} {v[0]:.4f}~{v[1]:.4f}" for k, v in exp.items()) or "未知"
+    return (f"⚠️ 倍率自检: 10mm 量块≈{px10:.0f}px → {mm_per_px:.6f} mm/px，"
+            f"不在预期范围（{exp_txt}）——先查量块是否垫错、镜头倍率、"
+            "是否测到了外台阶/倒角，别直接拿这个系数用")
+
+
+def capture_thickness_frames(args, n: int = 1) -> list:
+    """取厚度模式画面：--image 读图（重复 n 次验证确定性），否则同一相机会话连拍 n 帧。
+
+    连拍只在打开相机时做一次自动曝光（或 --exposure-us 固定曝光），帧间不重标曝光。
+    """
+    n = max(1, int(n))
+    if getattr(args, "image", None):
+        img = cv2.imread(args.image)
+        if img is None:
+            raise MeasureError(f"无法读取图片: {args.image}")
+        return [img] * n
+
+    kwargs = dict(config.CAMERA_KWARGS)
+    exp_us = getattr(args, "exposure_us", None)
+    if exp_us is not None:
+        kwargs["auto_exposure"] = False
+        kwargs["exposure_us"] = float(exp_us)
+    print(f"打开相机连拍 {n} 帧..." if n > 1 else "打开相机拍照...")
+    with create_camera(config.CAMERA_TYPE, **kwargs) as cam:
+        frames = [cam.capture() for _ in range(n)]
+    out = Path("data/captures") / "thickness_latest.jpg"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), frames[0])
+    if n > 1:
+        print(f"已保存: {out}（首帧；共 {n} 帧，帧间曝光锁定）")
+    else:
+        print(f"已保存: {out}")
+    return frames
+
+
+def _measure_frames(frames: list, args, mm_per_px, offset_mm: float) -> list:
+    cfg = getattr(config, "THICKNESS", {}) or {}
+    src = getattr(args, "image", None) or "相机现拍"
+    return [thickness.measure_thickness(f, cfg, mm_per_px=mm_per_px,
+                                        offset_mm=offset_mm, src_desc=src)
+            for f in frames]
+
+
 def run_thickness_on_frame(frame: np.ndarray, args):
     """对一帧侧视画面测厚度（CLI 与 GUI 共用；含落盘与缓存）。"""
     side = load_side_calib()
@@ -333,10 +395,7 @@ def run_thickness_on_frame(frame: np.ndarray, args):
     off = getattr(args, "side_offset_mm", None)
     if off is None:
         off = side.get("offset_mm", 0.0) or 0.0
-    cfg = getattr(config, "THICKNESS", {}) or {}
-    res = thickness.measure_thickness(
-        frame, cfg, mm_per_px=mpp, offset_mm=off,
-        src_desc=getattr(args, "image", None) or "相机现拍")
+    res = _measure_frames([frame], args, mpp, off)[0]
     if res.ok and res.mm is not None:
         thickness.write_cache(res)
     thickness.save_outputs(res)
@@ -344,37 +403,83 @@ def run_thickness_on_frame(frame: np.ndarray, args):
 
 
 def run_thickness_mode(args) -> None:
-    """CLI 的 --mode thickness：标定或测厚度，打印报告后返回。"""
-    img = grab_image(args, save_name="thickness_latest.jpg")
+    """CLI 的 --mode thickness：标定或测厚度（支持连拍中位），打印报告后返回。"""
+    n = max(1, int(getattr(args, "repeat", 1) or 1))
+    frames = capture_thickness_frames(args, n)
 
     if args.side_ref_mm is not None:
-        cfg = getattr(config, "THICKNESS", {}) or {}
-        res = thickness.measure_thickness(img, cfg, mm_per_px=None, offset_mm=0.0,
-                                          src_desc=args.image or "相机现拍")
+        results = _measure_frames(frames, args, None, 0.0)
+        res = thickness.aggregate(results) if n > 1 else results[0]
         if not res.ok or not res.px or res.px <= 0:
             thickness.save_outputs(res)
             raise MeasureError("厚度标定失败：" + (res.note or "没有量出像素差"))
         mpp = thickness.side_mm_per_px(res, float(args.side_ref_mm))
         off = float(args.side_offset_mm or 0.0)
         src = (f"量块真值 {args.side_ref_mm}mm / 实测 {res.px:.1f}px"
-               f"（图像 {args.image or '相机现拍'}）")
+               + (f"（{res.frames} 帧中位，有效 {res.frames_ok}）" if res.frames > 1 else "")
+               + f"（图像 {args.image or '相机现拍'}）")
         save_side_calibration(mpp, off, src)
         res.mm_per_px, res.offset_mm = mpp, off
         res.mm = float(args.side_ref_mm)
         res.lines = thickness.format_report(res)
         res.lines.append(f"\n侧视标定已写回 {RIG_PATH}：{mpp:.6f} mm/px（{src}）")
+        res.lines.append(_side_calib_sanity(mpp))
         thickness.save_outputs(res)
         for ln in res.lines:
             print(ln)
         return
 
-    res = run_thickness_on_frame(img, args)
+    side = load_side_calib()
+    mpp = getattr(args, "side_mm_per_px", None)
+    if mpp is None:
+        mpp = side.get("mm_per_px")
+    off = getattr(args, "side_offset_mm", None)
+    if off is None:
+        off = side.get("offset_mm", 0.0) or 0.0
+    results = _measure_frames(frames, args, mpp, off)
+    res = thickness.aggregate(results) if n > 1 else results[0]
+    if res.ok and res.mm is not None:
+        thickness.write_cache(res)
+    thickness.save_outputs(res)
     for ln in res.lines:
         print(ln)
     if not res.ok:
         raise MeasureError("厚度测量失败（原因见上面的报告；调试图 debug/thickness_debug.jpg）")
     if res.mm is None:
         raise MeasureError("厚度没有标定：先跑 `--mode thickness --side-ref-mm <量块真值>`")
+
+
+def run_self_test() -> None:
+    """不接相机的自检：合成厚度 band + 高度模型算术。失败直接退出码 1。"""
+    checks = list(thickness.synthetic_self_test())
+
+    rig = load_rig()
+    hm = _height_model()
+    base = rig.get("mm_per_px")
+    t_ref, scale = hm.get("thickness_ref_mm"), hm.get("scale_per_mm")
+    if not hm.get("enabled") or not base or t_ref is None or scale is None:
+        checks.append(("高度模型参数", False, "height_model 未启用或缺少 mm_per_px/t_ref/scale"))
+    else:
+        ns = argparse.Namespace(mm_per_px=None, ref_mm=None, no_height=False)
+        details, ok_all = [], True
+        for t in (float(t_ref), float(t_ref) - 7.9, float(t_ref) + 1.1):
+            ratio, _src, info = resolve_ratio(ns, 1.0, t)
+            want = float(base) * (1.0 + float(scale) * (t - float(t_ref)))
+            good = bool(info.get("applied")) and ratio is not None and abs(ratio - want) < 1e-12
+            ok_all &= good
+            details.append(f"t={t:.1f}→{ratio:.8f}")
+        ratio_none, _src2, info_none = resolve_ratio(ns, 1.0, None)
+        ok_all &= ((not info_none.get("applied")) and ratio_none is not None
+                   and abs(ratio_none - float(base)) < 1e-12)
+        checks.append(("高度模型 s(t)=mm_per_px×(1+k(t-t0))", ok_all,
+                       " / ".join(details) + f"；无厚度→基准 {ratio_none:.8f}"))
+
+    npass = sum(1 for _, ok, _d in checks if ok)
+    print(f"自检: {npass}/{len(checks)} 通过")
+    for name, ok, detail in checks:
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+    if npass != len(checks):
+        raise SystemExit(1)
 
 
 # ---------------- 失败提示 ----------------
@@ -911,6 +1016,17 @@ def run_roughness_mode(args) -> None:
 def main():
     args = build_parser().parse_args()
     # 参数放错模式时不静默忽略：它们都会写档案/改变读数，静默最危险。
+    if args.self_test:
+        run_self_test()
+        return
+    if getattr(args, "repeat", 1) < 1:
+        raise SystemExit("--repeat 必须 >= 1")
+    if args.mode != "thickness" and args.repeat != 1:
+        raise SystemExit("--repeat 只能配合 --mode thickness 使用")
+    if args.mode != "thickness" and getattr(args, "exposure_us", None) is not None:
+        raise SystemExit("--exposure-us 只能配合 --mode thickness 使用")
+    if getattr(args, "exposure_us", None) is not None and args.exposure_us <= 0:
+        raise SystemExit("--exposure-us 必须 > 0")
     if args.mode == "thickness" and args.ref_mm is not None:
         raise SystemExit("--ref-mm 是顶视机位标定，不能和 --mode thickness 一起用")
     if args.mode == "thickness" and args.thickness is not None:
