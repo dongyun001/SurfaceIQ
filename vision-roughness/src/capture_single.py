@@ -41,7 +41,7 @@ if __name__ == "__main__":
     import argparse
 
     # 无参数：相机与曝光统一由 src/config.py 决定（换相机只改那一处）。
-    # 见 capture_demo.py 的说明：保留空 parser 是为了 -h 与拒绝过时参数。
+    # 保留空 parser 是为了 -h 可用，并拒绝过时参数。
     argparse.ArgumentParser(
         description="单张采图（相机由 src/config.py 决定）").parse_args()
     main()
